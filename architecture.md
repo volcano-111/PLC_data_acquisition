@@ -161,7 +161,7 @@ coils = client.read_coils(address=0, count=8, unit=1)
 
 ```sql
 -- ============================================
--- 配置管理表
+-- PLC基础配置表（简化）
 -- ============================================
 
 CREATE TABLE plc_config (
@@ -170,10 +170,57 @@ CREATE TABLE plc_config (
     plc_name VARCHAR(100),
     ip_address VARCHAR(50) NOT NULL,
     port INT DEFAULT 502,
-    register_count INT DEFAULT 8,
-    coil_count INT DEFAULT 8,
-    register_addresses JSONB,
-    coil_addresses JSONB,
+    scan_interval_ms INT DEFAULT 100,
+    enabled BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+
+-- ============================================
+-- 字段配置表（每个寄存器/线圈单独定义）
+-- ============================================
+
+CREATE TABLE plc_field_config (
+    id SERIAL PRIMARY KEY,
+    plc_id VARCHAR(50) NOT NULL,
+    field_index INT NOT NULL,
+    field_type VARCHAR(20) NOT NULL,
+    field_name VARCHAR(50) NOT NULL,
+    unit VARCHAR(20),
+    description VARCHAR(255),
+    is_production_field BOOLEAN DEFAULT FALSE,
+    is_status_field BOOLEAN DEFAULT FALSE,
+    enabled BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE(plc_id, field_type, field_index)
+);
+
+CREATE INDEX idx_plc_field_production ON plc_field_config(plc_id, is_production_field) WHERE is_production_field = TRUE;
+CREATE INDEX idx_plc_field_status ON plc_field_config(plc_id, is_status_field) WHERE is_status_field = TRUE;
+
+-- 示例数据（实际使用时根据PLC具体定义）
+-- INSERT INTO plc_field_config (plc_id, field_type, field_index, field_name, unit, description, is_production_field, is_status_field) VALUES
+-- ('plc_001', 'register', 0, '产量', '件', '今日累计产量', TRUE, FALSE),
+-- ('plc_001', 'register', 1, '节拍', '件/分', '当前生产节拍', FALSE, FALSE),
+-- ('plc_001', 'register', 2, '目标产量', '件', '班次目标产量', FALSE, FALSE),
+-- ('plc_001', 'register', 3, '设备温度', '℃', '设备当前温度', FALSE, FALSE),
+-- ('plc_001', 'coil', 0, '运行', '', '产线运行状态', FALSE, TRUE),
+-- ('plc_001', 'coil', 1, '报警', '', '设备报警状态', FALSE, TRUE),
+-- ('plc_001', 'coil', 2, '急停', '', '急停按钮', FALSE, TRUE);
+
+-- ============================================
+-- 采集数据表
+-- ============================================
+
+CREATE TABLE plc_config (
+    id SERIAL PRIMARY KEY,
+    plc_id VARCHAR(50) UNIQUE NOT NULL,
+    plc_name VARCHAR(100),
+    ip_address VARCHAR(50) NOT NULL,
+    port INT DEFAULT 502,
+    register_addresses JSONB NOT NULL,    -- 寄存器地址列表，如 [0,1,2,3]
+    coil_addresses JSONB,                    -- 线圈地址列表，如 [0,1,2]
     scan_interval_ms INT DEFAULT 100,
     enabled BOOLEAN DEFAULT TRUE,
     config_version INT DEFAULT 1,
@@ -324,51 +371,97 @@ INSERT INTO system_config (config_key, config_value, description) VALUES
 
 ```sql
 -- ============================================
--- 产能与状态统计视图（帆软BI直接查询）
+-- 字段配置数据示例
 -- ============================================
+-- 实际使用时在 plc_field_config 表中配置每个PLC的寄存器/线圈定义
 
--- 今日产能（最新寄存器值）
+-- 今日产能（从 is_production_field 获取）
 CREATE VIEW daily_output AS
 SELECT 
-    plc_id,
-    DATE(collected_at) as date,
-    (register_values->>'r0')::int as "今日产能",
-    collected_at as "更新时间"
-FROM sensor_data 
-WHERE collected_at >= CURRENT_DATE
-ORDER BY collected_at DESC;
+    s.plc_id,
+    p.plc_name,
+    f.field_name,
+    f.unit,
+    (s.register_values->>(f.field_index::text))::int as value,
+    s.collected_at
+FROM sensor_data s
+JOIN plc_config p ON p.plc_id = s.plc_id
+JOIN plc_field_config f ON f.plc_id = s.plc_id 
+    AND f.field_type = 'register' 
+    AND f.is_production_field = TRUE
+WHERE s.collected_at >= CURRENT_DATE
+ORDER BY s.collected_at DESC;
+
+-- 产线状态（从 is_status_field 获取）
+CREATE VIEW line_status AS
+SELECT 
+    s.plc_id,
+    p.plc_name,
+    f.field_name,
+    (s.coil_values->>(f.field_index::text))::bool as status,
+    s.collected_at
+FROM sensor_data s
+JOIN plc_config p ON p.plc_id = s.plc_id
+JOIN plc_field_config f ON f.plc_id = s.plc_id 
+    AND f.field_type = 'coil' 
+    AND f.is_status_field = TRUE
+ORDER BY s.collected_at DESC;
 
 -- 产线状态统计（运行时间比率）
 CREATE VIEW line_status_stats AS
 SELECT 
-    plc_id,
-    DATE(collected_at) as date,
-    COUNT(*) FILTER (WHERE (coil_values->>'c0') = 'true') as "运行次数",
-    COUNT(*) FILTER (WHERE (coil_values->>'c0') = 'false') as "停止次数",
+    s.plc_id,
+    p.plc_name,
+    DATE(s.collected_at) as date,
+    COUNT(*) FILTER (WHERE (s.coil_values->>'0') = 'true') as "运行次数",
+    COUNT(*) FILTER (WHERE (s.coil_values->>'0') = 'false') as "停止次数",
     ROUND(
-        COUNT(*) FILTER (WHERE (coil_values->>'c0') = 'true')::numeric / 
+        COUNT(*) FILTER (WHERE (s.coil_values->>'0') = 'true')::numeric / 
         NULLIF(COUNT(*), 0) * 100, 2
     ) as "运行率_percent",
     COUNT(*) as "总采集次数"
-FROM sensor_data
-WHERE collected_at >= CURRENT_DATE
-GROUP BY plc_id, DATE(collected_at);
+FROM sensor_data s
+JOIN plc_config p ON p.plc_id = s.plc_id
+WHERE s.collected_at >= CURRENT_DATE
+GROUP BY s.plc_id, p.plc_name, DATE(s.collected_at);
 
 -- 班次产能汇总
 CREATE VIEW shift_output AS
 SELECT 
-    plc_id,
-    DATE(collected_at) as date,
+    s.plc_id,
+    p.plc_name,
+    DATE(s.collected_at) as date,
     CASE 
-        WHEN EXTRACT(HOUR FROM collected_at) BETWEEN 8 AND 20 THEN '白班'
+        WHEN EXTRACT(HOUR FROM s.collected_at) BETWEEN 8 AND 20 THEN '白班'
         ELSE '夜班'
     END as shift,
-    MAX((register_values->>'r0')::int) as "班次产能",
+    MAX((s.register_values->>'0')::int) as "班次产能",
     COUNT(*) as "采集次数"
-FROM sensor_data
-WHERE collected_at >= CURRENT_DATE - INTERVAL '1 day'
-GROUP BY plc_id, DATE(collected_at), 
-    CASE WHEN EXTRACT(HOUR FROM collected_at) BETWEEN 8 AND 20 THEN '白班' ELSE '夜班' END;
+FROM sensor_data s
+JOIN plc_config p ON p.plc_id = s.plc_id
+JOIN plc_field_config f ON f.plc_id = s.plc_id AND f.is_production_field = TRUE
+WHERE s.collected_at >= CURRENT_DATE - INTERVAL '1 day'
+GROUP BY s.plc_id, p.plc_name, DATE(s.collected_at), 
+    CASE WHEN EXTRACT(HOUR FROM s.collected_at) BETWEEN 8 AND 20 THEN '白班' ELSE '夜班' END;
+
+-- 全部字段最新值视图
+CREATE VIEW latest_field_values AS
+SELECT DISTINCT ON (s.plc_id, f.field_type, f.field_index)
+    s.plc_id,
+    p.plc_name,
+    f.field_type,
+    f.field_index,
+    f.field_name,
+    f.unit,
+    CASE 
+        WHEN f.field_type = 'register' THEN (s.register_values->>(f.field_index::text))::text
+        WHEN f.field_type = 'coil' THEN (s.coil_values->>(f.field_index::text))::text
+    END as value,
+    s.collected_at
+FROM sensor_data s
+JOIN plc_config p ON p.plc_id = s.plc_id
+JOIN plc_field_config f ON f.plc_id = s.plc_id AND f.enabled = TRUE
+ORDER BY s.plc_id, f.field_type, f.field_index, s.collected_at DESC;
 ```
 
 ### 4.2 本地 Redis Key 设计

@@ -15,8 +15,8 @@
 ### 1.2 系统规模
 
 - **PLC 数量**：50 台以内
-- **单台 PLC 配置**：8 个寄存器（32 位十进制）+ 8 个线圈
-- **采集频率**：毫秒级
+- **单台 PLC 配置**：动态配置（寄存器/线圈数量不固定）
+- **采集频率**：毫秒级原始采集，边缘聚合为秒级
 - **树莓派集群**：每台树莓派对应一台 PLC
 - **网络环境**：WiFi 连接
 
@@ -24,15 +24,16 @@
 
 | 需求类型 | 具体描述 |
 |---------|---------|
-| 数据采集 | 毫秒级采集多台基恩士 PLC 的寄存器和线圈数据 |
-| 实时显示 | 本地实时监控 PLC 数据状态 |
+| 数据采集 | 毫秒级采集基恩士 PLC 数据（动态寄存器/线圈数量） |
+| 产能计算 | 寄存器瞬时值直接体现当日产能 |
+| 产线状态 | 线圈状态（运行/停止/报警）用于状态统计 |
+| 边缘聚合 | 毫秒原始数据聚合为秒级数据上传，降低云端压力 |
 | 历史存储 | 数据本地缓存 + 云端持久化存储 |
 | 规则引擎 | 基于简单阈值判断的报警规则 |
-| 边缘计算 | 数据清洗、转换、规则匹配 |
 | 离线缓存 | 网络断连时本地缓存，恢复后自动同步 |
 | 运维监控 | 监控树莓派运行状态（CPU、内存、温度等） |
 | 远程更新 | 支持 OTA 远程部署更新 |
-| 配置管理 | 通过云端数据库配置表统一管理 |
+| 配置管理 | 通过云端数据库配置表统一管理动态寄存器/线圈配置 |
 
 ---
 
@@ -315,7 +316,59 @@ INSERT INTO system_config (config_key, config_value, description) VALUES
 ('sync_batch_size', '100', '每批次同步数据条数'),
 ('sync_interval_sec', '5', '同步间隔(秒)'),
 ('redis_cache_ttl', '10', 'Redis缓存TTL(秒)'),
-('heartbeat_interval_sec', '30', '心跳间隔(秒)');
+('heartbeat_interval_sec', '30', '心跳间隔(秒)'),
+('aggregate_seconds', '1', '边缘聚合窗口(秒)');
+```
+
+### 4.2 产能计算与状态统计视图
+
+```sql
+-- ============================================
+-- 产能与状态统计视图（帆软BI直接查询）
+-- ============================================
+
+-- 今日产能（最新寄存器值）
+CREATE VIEW daily_output AS
+SELECT 
+    plc_id,
+    DATE(collected_at) as date,
+    (register_values->>'r0')::int as "今日产能",
+    collected_at as "更新时间"
+FROM sensor_data 
+WHERE collected_at >= CURRENT_DATE
+ORDER BY collected_at DESC;
+
+-- 产线状态统计（运行时间比率）
+CREATE VIEW line_status_stats AS
+SELECT 
+    plc_id,
+    DATE(collected_at) as date,
+    COUNT(*) FILTER (WHERE (coil_values->>'c0') = 'true') as "运行次数",
+    COUNT(*) FILTER (WHERE (coil_values->>'c0') = 'false') as "停止次数",
+    ROUND(
+        COUNT(*) FILTER (WHERE (coil_values->>'c0') = 'true')::numeric / 
+        NULLIF(COUNT(*), 0) * 100, 2
+    ) as "运行率_percent",
+    COUNT(*) as "总采集次数"
+FROM sensor_data
+WHERE collected_at >= CURRENT_DATE
+GROUP BY plc_id, DATE(collected_at);
+
+-- 班次产能汇总
+CREATE VIEW shift_output AS
+SELECT 
+    plc_id,
+    DATE(collected_at) as date,
+    CASE 
+        WHEN EXTRACT(HOUR FROM collected_at) BETWEEN 8 AND 20 THEN '白班'
+        ELSE '夜班'
+    END as shift,
+    MAX((register_values->>'r0')::int) as "班次产能",
+    COUNT(*) as "采集次数"
+FROM sensor_data
+WHERE collected_at >= CURRENT_DATE - INTERVAL '1 day'
+GROUP BY plc_id, DATE(collected_at), 
+    CASE WHEN EXTRACT(HOUR FROM collected_at) BETWEEN 8 AND 20 THEN '白班' ELSE '夜班' END;
 ```
 
 ### 4.2 本地 Redis Key 设计
@@ -371,7 +424,59 @@ def evaluate_rule(rule: dict, value: float) -> bool:
     return conditions[rule['condition']](value, rule['threshold'])
 ```
 
-### 5.3 离线缓存服务
+### 5.4 边缘聚合服务
+
+**作用**：将毫秒级原始数据聚合为秒级数据，大幅降低云端压力
+
+```python
+class DataAggregator:
+    def __init__(self, window_size=1.0):
+        self.window_size = window_size  # 聚合窗口1秒
+        self.buffer = []  # 缓存原始数据
+
+    def aggregate(self, raw_data: dict) -> dict:
+        self.buffer.append(raw_data)
+
+        # 每秒计算一次聚合值
+        now = datetime.now()
+        if (now - self.last_agg_time).total_seconds() >= self.window_size:
+            return self._compute_aggregate()
+
+    def _compute_aggregate(self) -> dict:
+        if not self.buffer:
+            return None
+
+        registers = [d['registers'] for d in self.buffer]
+        coils = [d['coils'] for d in self.buffer]
+
+        agg = {
+            'plc_id': self.buffer[0]['plc_id'],
+            'collected_at': self.buffer[0]['timestamp'],
+            'register_count': len(registers[0]),
+            'coil_count': len(coils[0]),
+            'registers': {
+                f'r{i}': registers[-1][i]  # 最新值
+                for i in range(len(registers[0]))
+            },
+            'coils': {
+                f'c{i}': coils[-1][i]  # 最新状态
+                for i in range(len(coils[0]))
+            },
+            'raw_count': len(self.buffer),  # 原始数据条数
+        }
+        self.buffer = []
+        return agg
+```
+
+**聚合效果**：
+
+| 指标 | 原始数据 | 聚合后 | 降低比例 |
+|------|---------|--------|---------|
+| 采集频率 | 10次/秒 | 1次/秒 | 90% |
+| 日数据量 | 864,000条 | 86,400条 | 90% |
+| 50台日总量 | 43,200,000条 | 4,320,000条 | 90% |
+
+### 5.5 离线缓存服务
 
 - Redis List 作为 FIFO 队列
 - 队列大小限制（防止内存溢出）
@@ -457,15 +562,15 @@ PLC → pymodbus → 数据清洗 → Redis缓存 → 离线队列(持久化)
 
 ---
 
-## 八、性能估算
+## 八、性能估算（优化后）
 
-| 项目 | 估算值 |
-|-----|-------|
-| 单台 PLC 采集频率 | 10 次/秒 |
-| 单台 PLC 日数据量 | 864,000 条/天 |
-| 50 台 PLC 日数据量 | 43,200,000 条/天 |
-| 日数据存储量 | ~8.6 GB/天 |
-| PostgreSQL 90天存储量 | ~774 GB |
+| 项目 | 原始数据 | 聚合后 | 说明 |
+|------|---------|--------|-------|
+| 单台采集频率 | 10次/秒 | 1次/秒 | 边缘聚合 |
+| 单台日数据量 | 864,000条 | 86,400条 | 降低90% |
+| 50台日数据量 | 43,200,000条 | 4,320,000条 | 90% |
+| 日存储量 | ~8.6GB | ~0.86GB | PostgreSQL可承受 |
+| 90天存储量 | ~774GB | ~77GB | 需定期清理 |
 
 ---
 

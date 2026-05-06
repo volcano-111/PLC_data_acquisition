@@ -1,0 +1,58 @@
+# PLC Collector Configuration
+# Environment variable overrides: set RASPI_ID in env to override
+
+app:
+  name: plc-collector
+  version: 1.0.0
+  log_level: INFO
+
+raspi:
+  id: "${RASPI_ID}"  # set via env variable, e.g. RASPI_01
+
+plc:
+  host: "192.168.1.100"
+  port: 502
+  scan_interval_ms: 100
+
+redis:
+  host: "127.0.0.1"
+  port: 6379
+  db: 0
+  maxmemory: 768mb
+  maxmemory_policy: volatile-lru
+  sync_queue_maxlen: 200000
+  sync_queue_warn_ratio: 0.8
+  cache_ttl: 10
+
+postgres:
+  host: "${PG_HOST}"
+  port: 5432
+  database: plc_data
+  user: "${PG_USER}"
+  password: "${PG_PASSWORD}"
+  pool_min_size: 2
+  pool_max_size: 5
+
+sync:
+  batch_size: 100
+  interval_sec: 5
+  snapshot_interval_sec: 5
+
+config_poll:
+  interval_sec: 30
+
+heartbeat:
+  interval_sec: 30
+
+monitor:
+  prometheus_port: 9100
+
+rule_engine:
+  default_cooldown_sec: 60
+
+ota:
+  check_interval_sec: 300
+
+paths:
+  log_dir: /opt/plc-collector/logs
+  app_dir: /opt/plc-collector

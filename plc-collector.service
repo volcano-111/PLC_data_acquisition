@@ -1,0 +1,30 @@
+[Unit]
+Description=PLC Data Collector
+After=network.target redis-server.service
+Wants=redis-server.service
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/opt/plc-collector
+Environment="CONFIG_PATH=/opt/plc-collector/config/settings.yaml"
+Environment="RASPI_ID=CHANGE_ME"
+Environment="PG_HOST=CHANGE_ME"
+Environment="PG_USER=CHANGE_ME"
+Environment="PG_PASSWORD=CHANGE_ME"
+Environment="REDIS_PASSWORD=CHANGE_ME"
+ExecStart=/opt/plc-collector/.venv/bin/python /opt/plc-collector/src/main.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/plc-collector/logs/stdout.log
+StandardError=append:/opt/plc-collector/logs/stderr.log
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/plc-collector/logs /opt/plc-collector/data /opt/plc-collector
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

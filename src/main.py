@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""PLC Collector 主入口：串联所有模块。"""
+
+from __future__ import annotations
+
+"""PLC Collector — 主入口"""
 
 import asyncio
 import logging
+import logging.handlers
 import os
+import re
 import signal
 import sys
 import time
@@ -15,6 +20,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from collector import PLCCollector
+from config import validate, ConfigError
 from config_client import ConfigClient
 from edge_processor import EdgeProcessor
 from monitor import SystemMonitor
@@ -26,25 +32,45 @@ logger = logging.getLogger("main")
 
 
 def load_settings() -> dict:
-    cfg_path = os.environ.get("CONFIG_PATH", "/opt/plc-collector/config/settings.yaml")
-    with open(cfg_path) as f:
-        raw = f.read()
-    # 简单环境变量替换 ${KEY}
-    for key, val in os.environ.items():
-        raw = raw.replace(f"${{{key}}}", val)
+    default_cfg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "settings.yaml")
+    cfg_path = os.environ.get("CONFIG_PATH", default_cfg)
+    try:
+        with open(cfg_path) as f:
+            raw = f.read()
+    except FileNotFoundError:
+        raise ConfigError(f"configuration file not found: {cfg_path}")
 
-    cfg = yaml.safe_load(raw)
+    # 只替换配置中实际出现的 ${KEY} 占位符
+    placeholders = set(re.findall(r"\$\{(\w+)\}", raw))
+    for key in placeholders:
+        raw = raw.replace(f"${{{key}}}", os.environ.get(key, ""))
+
+    try:
+        cfg = yaml.safe_load(raw)
+    except yaml.YAMLError as e:
+        raise ConfigError(f"invalid YAML in {cfg_path}: {e}")
+
+    if cfg is None:
+        raise ConfigError("settings.yaml is empty or invalid YAML")
+    validate(cfg)
     return cfg
 
 
-def setup_logging(level: str = "INFO", log_dir: str = "/opt/plc-collector/logs"):
+def setup_logging(level: str = "INFO", log_dir: str = "logs",
+                  max_bytes: int = 10 * 1024 * 1024, backup_count: int = 5):
     os.makedirs(log_dir, exist_ok=True)
+    file_handler = logging.handlers.RotatingFileHandler(
+        os.path.join(log_dir, "app.log"),
+        encoding="utf-8",
+        maxBytes=max_bytes,
+        backupCount=backup_count,
+    )
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[
             logging.StreamHandler(),
-            logging.FileHandler(os.path.join(log_dir, "app.log"), encoding="utf-8"),
+            file_handler,
         ],
     )
 
@@ -71,12 +97,18 @@ class App:
     async def setup(self):
         logger.info("starting plc-collector v%s", self.cfg["app"]["version"])
 
-        self.redis = redis.Redis(
-            host=self.cfg["redis"]["host"],
-            port=self.cfg["redis"]["port"],
-            db=self.cfg["redis"]["db"],
-            decode_responses=True,
-        )
+        redis_kwargs = {
+            "host": self.cfg["redis"]["host"],
+            "port": self.cfg["redis"]["port"],
+            "db": self.cfg["redis"]["db"],
+            "decode_responses": True,
+            "protocol": 2,
+            "health_check_interval": self.cfg["redis"].get("health_check_interval", 30),
+            "retry_on_error": [ConnectionError, OSError, TimeoutError],
+        }
+        if self.cfg["redis"].get("password"):
+            redis_kwargs["password"] = self.cfg["redis"]["password"]
+        self.redis = redis.Redis(**redis_kwargs)
         await self.redis.ping()
         logger.info("redis connected")
 
@@ -88,6 +120,12 @@ class App:
             password=self.cfg["postgres"]["password"],
             min_size=self.cfg["postgres"]["pool_min_size"],
             max_size=self.cfg["postgres"]["pool_max_size"],
+            max_inactive_connection_lifetime=self.cfg["postgres"].get("max_inactive_connection_lifetime", 300),
+            server_settings={
+                "tcp_keepalives_idle": str(self.cfg["postgres"].get("keepalive_idle", 60)),
+                "tcp_keepalives_interval": str(self.cfg["postgres"].get("keepalive_interval", 10)),
+                "tcp_keepalives_count": str(self.cfg["postgres"].get("keepalive_count", 5)),
+            },
         )
         logger.info("postgres pool created")
 
@@ -99,11 +137,13 @@ class App:
             snapshot_interval=self.cfg["sync"]["snapshot_interval_sec"],
             queue_maxlen=q_maxlen,
             queue_warn_ratio=q_warn,
+            sync_queue_ttl=self.cfg["redis"]["sync_queue_ttl"],
         )
 
         self.rule_engine = RuleEngine(
             redis_client=self.redis,
             default_cooldown_sec=self.cfg["rule_engine"]["default_cooldown_sec"],
+            sync_queue_ttl=self.cfg["redis"]["sync_queue_ttl"],
         )
 
         self.sync_svc = DataSyncService(
@@ -118,6 +158,7 @@ class App:
             redis_client=self.redis,
             port=self.cfg["monitor"]["prometheus_port"],
             raspi_id=self.raspi_id,
+            health_port=self.cfg["monitor"].get("health_port", 8080),
         )
 
         self.config_client = ConfigClient(
@@ -132,6 +173,7 @@ class App:
             raspi_id=self.raspi_id,
             app_dir=self.cfg["paths"]["app_dir"],
             check_interval=self.cfg["ota"]["check_interval_sec"],
+            verify_ssl=self.cfg["ota"].get("verify_ssl", True),
         )
         self.ota.set_current_version(self.cfg["app"]["version"])
 
@@ -144,6 +186,11 @@ class App:
             redis_client=self.redis,
             scan_interval_ms=self.cfg["plc"]["scan_interval_ms"],
         )
+
+        self.collector.set_monitor(self.monitor)
+
+        # 背压：队列满时采集循环自动降频
+        self.collector.set_backpressure_func(lambda: self.processor and self.processor.queue_full)
 
         # --- 连线 ---
         async def on_raw_data(data):
@@ -162,21 +209,26 @@ class App:
         async def on_config_update(plc_id, config, registers, coils):
             self.collector.plc_id = plc_id
             self.collector.reconfigure(registers, coils)
-            # 拉取规则
-            await self._reload_rules(config["plc_id"])
+            self.processor.update_agg_modes(registers)
+            self.processor.update_coil_map(coils)
+            self.rule_engine.update_field_map(registers)
+            await self._reload_rules(plc_id)
 
         self.config_client.on_update(on_config_update)
 
     async def _reload_rules(self, plc_id: str):
-        rows = await self.pg_pool.fetch(
-            """SELECT id, rule_name, plc_id, register_index, condition,
-                      threshold, severity, message_template, cooldown_seconds, enabled
-               FROM alert_rules
-               WHERE plc_id = $1""",
-            plc_id,
-        )
-        if rows:
-            self.rule_engine.update_rules([dict(r) for r in rows])
+        try:
+            rows = await self.pg_pool.fetch(
+                """SELECT id, rule_name, plc_id, register_index, condition,
+                          threshold, severity, message_template, cooldown_seconds, enabled
+                   FROM alert_rules
+                   WHERE plc_id = $1""",
+                plc_id,
+            )
+            if rows:
+                self.rule_engine.update_rules([dict(r) for r in rows])
+        except Exception:
+            logger.exception("failed to reload alert rules for plc=%s", plc_id)
 
     async def start(self):
         await self.setup()
@@ -209,14 +261,37 @@ class App:
             healthy = await self.processor.check_queue_health()
             await self.monitor.update_queue_metrics(qlen, not healthy)
 
+            # 同步健康状态到 HTTP health check 端点
+            if self.sync_svc:
+                self.monitor.set_health(
+                    pg_ok=self.sync_svc.online,
+                    collecting=self.collector._running,
+                )
+
     async def shutdown(self):
         logger.info("shutting down...")
         self._shutdown_event.set()
 
-        for svc in [self.collector, self.sync_svc, self.config_client, self.monitor, self.ota]:
+        # 1. 先停采集，防止新数据进入
+        if self.collector:
+            await self.collector.stop()
+            logger.info("collector stopped")
+
+        # 2. 将 buffer 中残余数据刷入 Redis 队列
+        if self.processor:
+            await self.processor.flush()
+
+        # 3. 停配置、OTA、监控等非关键服务
+        for svc in [self.config_client, self.monitor, self.ota]:
             if svc:
                 await svc.stop()
 
+        # 4. 尽量把 Redis 队列里的数据同步到 PG
+        if self.sync_svc:
+            await self.sync_svc.drain()
+            await self.sync_svc.stop()
+
+        # 5. 取消所有后台 task
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -229,15 +304,32 @@ class App:
         logger.info("shutdown complete")
 
 
+def _make_shutdown_handler(app: App):
+    """Create a shutdown handler that captures the app reference (avoids closure-in-loop bug)."""
+    def handler():
+        asyncio.create_task(app.shutdown())
+    return handler
+
+
 async def main():
-    cfg = load_settings()
-    setup_logging(cfg["app"]["log_level"], cfg["paths"]["log_dir"])
+    try:
+        cfg = load_settings()
+    except ConfigError as e:
+        print(f"FATAL: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    setup_logging(
+        cfg["app"]["log_level"],
+        cfg["paths"]["log_dir"],
+        max_bytes=cfg["paths"].get("log_max_bytes", 10 * 1024 * 1024),
+        backup_count=cfg["paths"].get("log_backup_count", 5),
+    )
 
     app = App(cfg)
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, lambda: asyncio.create_task(app.shutdown()))
+        loop.add_signal_handler(sig, _make_shutdown_handler(app))
 
     await app.start()
 

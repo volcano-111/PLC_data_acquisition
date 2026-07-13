@@ -10,7 +10,7 @@ raspi:
   id: "${RASPI_ID}"  # set via env variable, e.g. RASPI_01
 
 plc:
-  host: "192.168.1.100"
+  host: "192.168.0.10"
   port: 502
   scan_interval_ms: 100
 
@@ -18,11 +18,15 @@ redis:
   host: "127.0.0.1"
   port: 6379
   db: 0
+  password: "${REDIS_PASSWORD}"
   maxmemory: 768mb
   maxmemory_policy: volatile-lru
   sync_queue_maxlen: 200000
   sync_queue_warn_ratio: 0.8
+  sync_queue_ttl: 604800
   cache_ttl: 10
+  health_check_interval: 30
+  retry_on_timeout: true
 
 postgres:
   host: "${PG_HOST}"
@@ -32,11 +36,15 @@ postgres:
   password: "${PG_PASSWORD}"
   pool_min_size: 2
   pool_max_size: 5
+  max_inactive_connection_lifetime: 300
+  keepalive_idle: 60
+  keepalive_interval: 10
+  keepalive_count: 5
 
 sync:
   batch_size: 100
   interval_sec: 5
-  snapshot_interval_sec: 5
+  snapshot_interval_sec: 60
 
 config_poll:
   interval_sec: 30
@@ -45,14 +53,18 @@ heartbeat:
   interval_sec: 30
 
 monitor:
-  prometheus_port: 9100
+  prometheus_port: 9101
+  health_port: 8080
 
 rule_engine:
   default_cooldown_sec: 60
 
 ota:
   check_interval_sec: 300
+  verify_ssl: true
 
 paths:
-  log_dir: /opt/plc-collector/logs
-  app_dir: /opt/plc-collector
+  log_dir: logs
+  app_dir: "."
+  log_max_bytes: 10485760
+  log_backup_count: 5
